@@ -111,6 +111,27 @@ AppleScript to select that exact tab and raise its window). For other hosts —
 iTerm2, VS Code, the Claude Code desktop app — it falls back to opening the
 session's project folder in Finder.
 
+### Notch mode (dynamic island)
+
+On a notched MacBook, signal can live **in the notch** instead of the top-right
+corner — a black surface flush against the notch that shows a flowing,
+DNA-like sine wave (a bright strand + a faded strand + faint rungs) instead of
+lamps. It's designed to be ambient, not distracting:
+
+- **At rest** it's a thin wave in the chin just below the notch. The wave
+  **flows only while a session is active** (colored amber/green/red by the most
+  urgent session) and goes still when everything's idle.
+- **Needs permission** → the chin drops a little and the wave turns red with a
+  small periodic *bounce* — a nudge, not a popup.
+- **Hover** → it expands into per-session rows: a flowing wave with the session
+  name in front, plus the ✎ rename / ✕ dismiss controls and click-to-jump.
+
+Notch mode is the default when a notch is present. Switch between it and the
+classic lamp panel with the hover toggle (a mini-lamp button on the island, or
+a notch button in the classic panel's hover controls); the choice is saved to
+`~/.claude/signal/config.json` (`"mode"`). On external monitors / non-notched
+Macs it always uses the classic panel. Set `SIGNAL_NO_NOTCH=1` to force classic.
+
 ## Test without a real session
 
 ```bash

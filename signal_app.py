@@ -16,6 +16,7 @@ Requires pyobjc (see requirements.txt); run via start.command / the venv.
 """
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -28,6 +29,7 @@ from Cocoa import (
     NSBackingStoreBuffered,
     NSBezierPath,
     NSColor,
+    NSEvent,
     NSFont,
     NSFontAttributeName,
     NSForegroundColorAttributeName,
@@ -88,8 +90,27 @@ SCREEN_MARGIN = 12
 BTN_D = 12           # app close / minimize button diameter
 ROW_BTN_D = 11       # per-session dismiss (✕) button diameter
 
+# Notch "dynamic island" mode: a black surface flush against the notch that
+# merges with it and shows a flowing DNA-like sine wave (bright + faded strands
+# with faint rungs). At rest it's a thin wave in the chin under the notch; on
+# hover it expands into per-session rows (wave + name). Only used when the main
+# display has a notch (see detect_notch); classic top-right panel is fallback.
+ISLAND_CHIN = 15      # compact: wave-strip height hanging below the notch
+ISLAND_DROP = 9       # extra downward drop when a session needs permission
+ISLAND_CORNER = 12    # bottom corner radius of the island body
+ISLAND_EXP_W = 300    # expanded width
+ISLAND_ROW_H = 34     # expanded per-session row height
+ISLAND_TOPGAP = 8     # gap below the notch before the first expanded row
+ISLAND_BOT_PAD = 12   # padding below the last expanded row
+ISLAND_PADX = 16      # left/right inset for expanded content
+ISLAND_WAVE_W = 150   # width of the per-row wave in the expanded view
+ISLAND_WAVE_AMP = 4.0 # compact wave amplitude (points)
+BOUNCE_AMP = 3.0      # red-state "little bounce" hop height (points)
+
 POLL_INTERVAL = 0.25
 BLINK_INTERVAL = 0.5
+ANIM_INTERVAL = 0.04  # ~25fps wave animation (only redraws when active/hover)
+WAVE_SPEED = 0.12     # phase advance per frame — flows forward, gently
 
 # Colors
 def _rgb(r, g, b, a=1.0):
@@ -105,6 +126,11 @@ HOUSING = _rgb(0.0, 0.0, 0.0, 0.92)       # the black traffic-light casing
 BORDER = _rgb(1.0, 1.0, 1.0, 0.22)         # subtle casing edge
 TEXT = _rgb(1.0, 1.0, 1.0, 0.92)
 HEADER_TEXT = _rgb(1.0, 1.0, 1.0, 0.45)
+ISLAND_BLACK = _rgb(0.0, 0.0, 0.0, 1.0)    # solid, to merge with the notch
+IDLE_WAVE = _rgb(0.55, 0.60, 0.75)         # calm neutral wave when nothing runs
+
+# Wave color per state (mirrors the lamp colors; ready settles on green).
+WAVE_COLOR = {"red": RED, "amber": AMBER, "green": GREEN, "ready": GREEN, "idle": IDLE_WAVE}
 
 # (state -> which of the three lamps is the active one)
 ORDER = ["red", "amber", "green"]
@@ -178,6 +204,35 @@ def save_config(cfg):
         pass
 
 
+def detect_notch():
+    """Return (x, y, w, h) of the notch on the main display, or None.
+
+    x/y is the bottom-left of the notch rect in screen coordinates; it sits
+    flush at the top-center of a built-in notched display. Returns None on
+    external monitors / older Macs (no notch), so callers fall back to the
+    classic top-right panel. Never raises.
+    """
+    try:
+        s = NSScreen.mainScreen()
+        if s is None:
+            return None
+        insets = s.safeAreaInsets()
+        if insets.top <= 0:
+            return None  # no notch on this display
+        f = s.frame()
+        left = s.auxiliaryTopLeftArea()
+        right = s.auxiliaryTopRightArea()
+        notch_w = f.size.width - left.size.width - right.size.width
+        if notch_w <= 0:
+            return None
+        x = f.origin.x + left.size.width
+        h = insets.top
+        y = f.origin.y + f.size.height - h
+        return (x, y, notch_w, h)
+    except Exception:
+        return None
+
+
 class SignalView(NSView):
     def initWithFrame_(self, frame):
         self = objc.super(SignalView, self).initWithFrame_(frame)
@@ -189,6 +244,12 @@ class SignalView(NSView):
         self.collapsed = False
         self.orientation = "vertical"   # controller overrides from config
         self.controller = None
+        # Notch/island mode (set by the controller when a notch is present).
+        self.island = False
+        self.has_notch = False   # notch exists (enables the mode-toggle button)
+        self.expanded = False
+        self.notch_w = 0.0
+        self.notch_h = 0.0
         return self
 
     def isOpaque(self):
@@ -213,14 +274,24 @@ class SignalView(NSView):
 
     def mouseEntered_(self, event):
         self.hover = True
+        if self.island and self.controller is not None:
+            self.controller.recompute_island()  # snappy expand on entry
         self.setNeedsDisplay_(True)
 
     def mouseExited_(self, event):
+        if self.island:
+            # Island hover is owned by the controller's mouse-location poll:
+            # tracking-area exits fire spuriously while the panel animates its
+            # resize, which caused the open/close flicker. Ignore them here.
+            return
         self.hover = False
         self.setNeedsDisplay_(True)
 
     def mouseDown_(self, event):
         loc = self.convertPoint_fromView_(event.locationInWindow(), None)
+        if self.island:
+            self._handle_island_click(loc)
+            return
         close_rect, mini_rect, orient_rect = self._button_rects()
         if NSPointInRect(loc, close_rect):
             NSApplication.sharedApplication().terminate_(None)
@@ -232,6 +303,10 @@ class SignalView(NSView):
         if NSPointInRect(loc, orient_rect):
             if self.controller is not None:
                 self.controller.toggle_orientation()
+            return
+        if self.has_notch and NSPointInRect(loc, self._notch_button_rect()):
+            if self.controller is not None:
+                self.controller.set_mode("notch")
             return
         # Per-session dismiss: remove just that session's light.
         for brect, fpath in self._row_close_rects():
@@ -270,6 +345,14 @@ class SignalView(NSView):
         return close_rect, mini_rect, orient_rect
 
     @objc.python_method
+    def _notch_button_rect(self):
+        """Classic-mode hover button (4th) to switch into notch/island mode."""
+        h = self.bounds().size.height
+        w = self.bounds().size.width
+        y = h - PAD - BTN_D + 1
+        return NSMakeRect(w - PAD - 4 * BTN_D - 18, y, BTN_D, BTN_D)
+
+    @objc.python_method
     def _draw_button(self, rect, kind, d=BTN_D):
         # subtle circular background
         _rgb(1.0, 1.0, 1.0, 0.16).set()
@@ -296,6 +379,21 @@ class SignalView(NSView):
                 px, py = (cx + o, cy) if target_horizontal else (cx, cy + o)
                 dot = NSMakeRect(px - r, py - r, 2 * r, 2 * r)
                 NSBezierPath.bezierPathWithOvalInRect_(dot).fill()
+            return
+        if kind == "lamp":
+            # Mini traffic light (3 stacked dots) — switch to the lamp panel.
+            cx = rect.origin.x + d / 2.0
+            r = 1.4
+            _rgb(1.0, 1.0, 1.0, 0.85).set()
+            for o in (3.2, 0.0, -3.2):
+                dot = NSMakeRect(cx - r, rect.origin.y + d / 2.0 + o - r, 2 * r, 2 * r)
+                NSBezierPath.bezierPathWithOvalInRect_(dot).fill()
+            return
+        if kind == "notch":
+            # A little notch tab — switch to the notch island.
+            _rgb(1.0, 1.0, 1.0, 0.85).set()
+            tab = NSMakeRect(rect.origin.x + 2, rect.origin.y + d / 2.0, d - 4, d / 2.0 - 1)
+            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(tab, 2.0, 2.0).fill()
             return
         line = NSBezierPath.bezierPath()
         line.setLineWidth_(1.4)
@@ -476,7 +574,7 @@ class SignalView(NSView):
             pass
 
     @objc.python_method
-    def _draw_light(self, rect, state):
+    def _draw_light(self, rect, state, horizontal=None):
         casing = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
             rect, 6.0, 6.0
         )
@@ -486,7 +584,8 @@ class SignalView(NSView):
         casing.setLineWidth_(1.0)
         casing.stroke()
 
-        horizontal = self.orientation == "horizontal"
+        if horizontal is None:
+            horizontal = self.orientation == "horizontal"
         active_lamp = STATE_LAMP.get(state)
         for j, lamp in enumerate(ORDER):  # red, amber, green (top→bottom / L→R)
             if horizontal:
@@ -516,6 +615,214 @@ class SignalView(NSView):
             circle = NSMakeRect(cx - LAMP_D / 2.0, cy - LAMP_D / 2.0, LAMP_D, LAMP_D)
             NSBezierPath.bezierPathWithOvalInRect_(circle).fill()
 
+    # --- notch "dynamic island" mode -------------------------------------
+    @objc.python_method
+    def _island_body_path(self):
+        """Island outline: square top (flush to the screen bezel, so it butts
+        against the notch), rounded bottom corners."""
+        b = self.bounds()
+        w, h = b.size.width, b.size.height
+        r = ISLAND_CORNER
+        p = NSBezierPath.bezierPath()
+        p.moveToPoint_(NSMakePoint(0, h))
+        p.lineToPoint_(NSMakePoint(w, h))
+        p.appendBezierPathWithArcFromPoint_toPoint_radius_(
+            NSMakePoint(w, 0), NSMakePoint(0, 0), r
+        )
+        p.appendBezierPathWithArcFromPoint_toPoint_radius_(
+            NSMakePoint(0, 0), NSMakePoint(0, h), r
+        )
+        p.closePath()
+        return p
+
+    @objc.python_method
+    def _phase(self):
+        return self.controller.phase if self.controller is not None else 0.0
+
+    @objc.python_method
+    def _agg_state(self):
+        """Most urgent state across sessions (drives the compact wave color)."""
+        best = "idle"
+        for rec in self.sessions:
+            s = rec.get("state", "idle")
+            if URGENCY.get(s, 4) < URGENCY.get(best, 4):
+                best = s
+        return best
+
+    @objc.python_method
+    def _draw_wave(self, rect, color, phase, amp, cycles=2.2, back=True):
+        """A flowing DNA-like double helix: two phase-shifted sine strands (a
+        bright front + a faded back) with faint connecting rungs. Advancing
+        `phase` over time makes it flow."""
+        x0 = rect.origin.x
+        x1 = x0 + rect.size.width
+        cy = rect.origin.y + rect.size.height / 2.0
+        k = 2.0 * math.pi * cycles / max(rect.size.width, 1.0)
+        step = 2.0
+
+        # Subtract the travelling term so an increasing phase flows the wave
+        # forward (left -> right), which reads better than the reverse.
+        def strand(off):
+            p = NSBezierPath.bezierPath()
+            p.setLineWidth_(1.7)
+            x = x0
+            first = True
+            while x <= x1:
+                y = cy + amp * math.sin(k * (x - x0) - phase + off)
+                pt = NSMakePoint(x, y)
+                if first:
+                    p.moveToPoint_(pt)
+                    first = False
+                else:
+                    p.lineToPoint_(pt)
+                x += step
+            return p
+
+        # faint rungs between the two strands (the DNA "ladder")
+        rung = NSBezierPath.bezierPath()
+        rung.setLineWidth_(1.0)
+        x = x0
+        while x <= x1:
+            y1 = cy + amp * math.sin(k * (x - x0) - phase)
+            y2 = cy + amp * math.sin(k * (x - x0) - phase + math.pi)
+            rung.moveToPoint_(NSMakePoint(x, y1))
+            rung.lineToPoint_(NSMakePoint(x, y2))
+            x += step * 4
+        color.colorWithAlphaComponent_(0.18).set()
+        rung.stroke()
+
+        if back:  # faded/dark back strand
+            color.colorWithAlphaComponent_(0.38).set()
+            strand(math.pi).stroke()
+        color.set()  # bright front strand
+        strand(0.0).stroke()
+
+    @objc.python_method
+    def _draw_island_compact(self):
+        b = self.bounds()
+        chin_h = b.size.height - self.notch_h
+        st = self._agg_state()
+        color = WAVE_COLOR.get(st, IDLE_WAVE)
+        active = st in ("red", "amber", "green")
+        amp = ISLAND_WAVE_AMP if active else 1.6
+        # On permission (red): a small periodic hop (a quick down-and-back arc
+        # then a rest), like a gentle Dock bounce but much subtler — a nudge,
+        # not a demand.
+        bob = 0.0
+        if st == "red":
+            u = (self._phase() * 0.22) % 1.0     # one bounce every ~1.5s
+            if u < 0.4:                           # hop occupies ~40% of cycle
+                bob = -BOUNCE_AMP * math.sin(math.pi * (u / 0.4))
+        strip = NSMakeRect(8, bob, max(b.size.width - 16, 1), chin_h)
+        self._draw_wave(strip, color, self._phase(), amp, cycles=2.2, back=active)
+
+    @objc.python_method
+    def _island_rows(self):
+        """Per-session layout rects for the expanded island (wave/label/btns)."""
+        if not self.sessions:
+            return []
+        b = self.bounds()
+        w = b.size.width
+        top = b.size.height - self.notch_h - ISLAND_TOPGAP
+        rows = []
+        for i, rec in enumerate(self.sessions):
+            cy = top - i * ISLAND_ROW_H - ISLAND_ROW_H / 2.0
+            wave = NSMakeRect(ISLAND_PADX, cy - (ISLAND_ROW_H - 10) / 2.0,
+                              ISLAND_WAVE_W, ISLAND_ROW_H - 10)
+            close = NSMakeRect(
+                w - ISLAND_PADX - ROW_BTN_D, cy - ROW_BTN_D / 2.0, ROW_BTN_D, ROW_BTN_D
+            )
+            edit = NSMakeRect(
+                w - ISLAND_PADX - 2 * ROW_BTN_D - 6, cy - ROW_BTN_D / 2.0,
+                ROW_BTN_D, ROW_BTN_D,
+            )
+            rows.append({
+                "wave": wave, "close": close, "edit": edit,
+                "label_x": ISLAND_PADX + ISLAND_WAVE_W + 12, "cy": cy,
+                "rec": rec, "i": i,
+            })
+        return rows
+
+    @objc.python_method
+    def _island_mode_rect(self):
+        """Small top-right toggle to switch back to the classic lamp panel."""
+        b = self.bounds()
+        return NSMakeRect(
+            b.size.width - ISLAND_PADX - ROW_BTN_D,
+            b.size.height - self.notch_h - ROW_BTN_D - 1,
+            ROW_BTN_D, ROW_BTN_D,
+        )
+
+    @objc.python_method
+    def _draw_island_expanded(self):
+        label_attrs = {
+            NSFontAttributeName: NSFont.systemFontOfSize_(12),
+            NSForegroundColorAttributeName: TEXT,
+        }
+        if not self.sessions:
+            ph = {
+                NSFontAttributeName: NSFont.systemFontOfSize_(12),
+                NSForegroundColorAttributeName: HEADER_TEXT,
+            }
+            cy = (self.bounds().size.height - self.notch_h) / 2.0 - 6
+            self._draw_centered("no sessions", cy, ph)
+            return
+        for r in self._island_rows():
+            st = r["rec"].get("state", "idle")
+            color = WAVE_COLOR.get(st, IDLE_WAVE)
+            active = st in ("red", "amber", "green")
+            self._draw_wave(r["wave"], color, self._phase() + r["i"] * 1.3,
+                            5.0 if active else 1.8, cycles=2.0, back=active)
+            label = self._label_display(r["rec"])
+            s = NSString.stringWithString_(label)
+            sz = s.sizeWithAttributes_(label_attrs)
+            s.drawAtPoint_withAttributes_(
+                NSMakePoint(r["label_x"], r["cy"] - sz.height / 2.0), label_attrs
+            )
+        if self.hover:  # controls only when the mouse is actually on the island
+            for r in self._island_rows():
+                self._draw_button(r["close"], "close", ROW_BTN_D)
+                self._draw_button(r["edit"], "pencil", ROW_BTN_D)
+            self._draw_button(self._island_mode_rect(), "lamp", ROW_BTN_D)
+
+    @objc.python_method
+    def _draw_island(self):
+        ISLAND_BLACK.set()
+        self._island_body_path().fill()
+        if self.expanded:
+            self._draw_island_expanded()
+        else:
+            self._draw_island_compact()
+
+    @objc.python_method
+    def _handle_island_click(self, loc):
+        if self.expanded:
+            if NSPointInRect(loc, self._island_mode_rect()):
+                if self.controller is not None:
+                    self.controller.set_mode("lamp")
+                return
+            for r in self._island_rows():
+                if NSPointInRect(loc, r["close"]):
+                    f = r["rec"].get("_file")
+                    if f:
+                        try:
+                            os.remove(f)
+                        except OSError:
+                            pass
+                        if self.controller is not None:
+                            self.controller.onPoll_(None)
+                    return
+                if NSPointInRect(loc, r["edit"]):
+                    self._rename_session(r["rec"])
+                    return
+            for r in self._island_rows():  # click a row -> jump to its terminal
+                row = NSMakeRect(
+                    0, r["cy"] - ISLAND_ROW_H / 2.0, self.bounds().size.width, ISLAND_ROW_H
+                )
+                if NSPointInRect(loc, row):
+                    self._jump_to_session(r["rec"])
+                    return
+
     @objc.python_method
     def _draw_centered(self, text, cy, attrs):
         size = NSString.stringWithString_(text).sizeWithAttributes_(attrs)
@@ -525,6 +832,10 @@ class SignalView(NSView):
         )
 
     def drawRect_(self, rect):
+        if self.island:
+            self._draw_island()
+            return
+
         bounds = self.bounds()
         h = bounds.size.height
         w = bounds.size.width
@@ -547,6 +858,8 @@ class SignalView(NSView):
             self._draw_button(close_rect, "close")
             self._draw_button(mini_rect, "plus" if self.collapsed else "minus")
             self._draw_button(orient_rect, "orient")
+            if self.has_notch:
+                self._draw_button(self._notch_button_rect(), "notch")
 
         if self.collapsed:
             return
@@ -583,6 +896,18 @@ class SignalView(NSView):
                 self._draw_button(brect, "pencil", ROW_BTN_D)
 
 
+class NotchPanel(NSPanel):
+    """A panel that may sit flush against the very top of the screen.
+
+    AppKit normally constrains windows to stay below the menu bar, which would
+    leave a gap under the notch. Returning the requested frame unchanged lets
+    the island butt right up against the notch so the two merge seamlessly.
+    """
+
+    def constrainFrameRect_toScreen_(self, frameRect, screen):
+        return frameRect
+
+
 class Controller(NSObject):
     def setup(self):
         self.panel = None
@@ -595,10 +920,24 @@ class Controller(NSObject):
         orientation = load_config().get("orientation")
         self.orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
 
+        # Notch "dynamic island" mode when the main display has a notch, unless
+        # explicitly disabled. Defaults on for notched displays; the user can
+        # switch to the classic lamp panel (persisted as config "mode").
+        self.notch = None if os.environ.get("SIGNAL_NO_NOTCH") else detect_notch()
+        mode = load_config().get("mode")
+        if mode not in ("notch", "lamp"):
+            mode = "notch" if self.notch is not None else "lamp"
+        self.island = mode == "notch" and self.notch is not None
+        self.expanded = False
+        self._island_cur = None  # cached (w, h) so we only re-frame on change
+        self.phase = 0.0         # advancing wave phase (island animation)
+
         height = self._height_for(1)
         rect = NSMakeRect(0, 0, self._width(), height)
         mask = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        # NotchPanel lets us sit flush against the notch (a normal panel would
+        # be constrained below the menu bar, leaving a gap under the notch).
+        panel = NotchPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             rect, mask, NSBackingStoreBuffered, False
         )
         panel.setLevel_(NSStatusWindowLevel)
@@ -607,7 +946,8 @@ class Controller(NSObject):
         panel.setHasShadow_(True)
         panel.setFloatingPanel_(True)
         panel.setBecomesKeyOnlyIfNeeded_(True)
-        panel.setMovableByWindowBackground_(True)
+        # The island stays locked to the notch; only the classic panel drags.
+        panel.setMovableByWindowBackground_(not self.island)
         panel.setCollectionBehavior_(
             NSWindowCollectionBehaviorCanJoinAllSpaces
             | NSWindowCollectionBehaviorStationary
@@ -616,6 +956,11 @@ class Controller(NSObject):
         view = SignalView.alloc().initWithFrame_(rect)
         view.controller = self
         view.orientation = self.orientation
+        view.island = self.island
+        view.has_notch = self.notch is not None
+        if self.notch is not None:
+            view.notch_w = self.notch[2]
+            view.notch_h = self.notch[3]
         panel.setContentView_(view)
         self.panel = panel
         self.view = view
@@ -625,6 +970,9 @@ class Controller(NSObject):
         )
         NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             BLINK_INTERVAL, self, "onBlink:", None, True
+        )
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            ANIM_INTERVAL, self, "onAnim:", None, True
         )
         self.onPoll_(None)
         return self
@@ -673,12 +1021,110 @@ class Controller(NSObject):
         return self._height_for(len(self.view.sessions))
 
     @objc.python_method
+    def _island_metrics(self, expanded, n):
+        """(width, height) of the island for the given state and session count."""
+        _nx, _ny, nw, nh = self.notch
+        if expanded:
+            w = ISLAND_EXP_W
+            h = nh + ISLAND_TOPGAP + max(n, 1) * ISLAND_ROW_H + ISLAND_BOT_PAD
+        else:
+            # Hug the notch exactly; drop a little further when a session is
+            # waiting on permission, so the red wave dips into view.
+            w = nw
+            drop = ISLAND_DROP if any(
+                r.get("state") == "red" for r in self.view.sessions
+            ) else 0
+            h = nh + ISLAND_CHIN + drop
+        return w, h
+
+    @objc.python_method
+    def _island_reposition(self, w, h, animate):
+        """Center the island on the notch, flush to the very top of the screen."""
+        screen = NSScreen.mainScreen()
+        if screen is None:
+            return
+        nx, _ny, nw, _nh = self.notch
+        f = screen.frame()
+        x = nx + nw / 2.0 - w / 2.0
+        y = f.origin.y + f.size.height - h  # top edge at the screen top
+        self.panel.setFrame_display_animate_(NSMakeRect(x, y, w, h), True, animate)
+
+    @objc.python_method
     def relayout(self):
+        if self.island:
+            w, h = self._island_metrics(self.expanded, len(self.view.sessions))
+            if (w, h) != self._island_cur:
+                # Animate the grow/shrink for the dynamic-island feel; the first
+                # placement snaps (no prior frame to animate from).
+                self._island_reposition(w, h, animate=self._island_cur is not None)
+                self._island_cur = (w, h)
+            return
         # Keep the top edge anchored so it grows downward, not from the corner.
         height = self._desired_height()
         if height != self.cur_height:
             self._reposition(height)
             self.cur_height = height
+
+    @objc.python_method
+    def recompute_island(self):
+        """Expand only when hovered; a permission (red) gently drops the chin
+        but does NOT auto-expand into rows (stays a calm signal, not a popup)."""
+        if not self.island or self.view is None:
+            return
+        self.expanded = bool(self.view.hover)
+        self.view.expanded = self.expanded
+        self.relayout()
+        self.view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def set_mode(self, mode):
+        """Switch between the notch island and the classic lamp panel, in place."""
+        mode = "notch" if (mode == "notch" and self.notch is not None) else "lamp"
+        self.island = mode == "notch"
+        self.view.island = self.island
+        cfg = load_config()
+        cfg["mode"] = mode
+        save_config(cfg)
+        self.panel.setMovableByWindowBackground_(not self.island)
+        self._island_cur = None
+        self.cur_height = -1
+        if not self.island:
+            self.positioned = False  # re-pin the classic panel to top-right
+        if self.island:
+            self.recompute_island()
+        else:
+            self.relayout()
+        self.view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def _update_island_hover(self):
+        """Own island hover via the actual mouse position vs the panel frame.
+
+        This gives natural hysteresis (you only collapse once you leave the
+        larger *expanded* frame), so it can't oscillate at the edges the way
+        tracking-area enter/exit events did during the resize animation.
+        """
+        if not self.island or self.view is None:
+            return
+        inside = NSPointInRect(NSEvent.mouseLocation(), self.panel.frame())
+        if inside != self.view.hover:
+            self.view.hover = inside
+            self.recompute_island()
+
+    def onAnim_(self, _timer):
+        # Flow the wave only when something is happening or the island is
+        # hovered; stay perfectly still when idle (ambient, not distracting).
+        if not self.island or self.view is None:
+            return
+        self._update_island_hover()
+        active = self.view.hover or any(
+            r.get("state") in ("red", "amber", "green") for r in self.view.sessions
+        )
+        if active:
+            self.phase += WAVE_SPEED
+            if self.phase > 1e6:
+                self.phase = 0.0
+            self.view.setNeedsDisplay_(True)
 
     @objc.python_method
     def toggle_collapsed(self):
@@ -702,7 +1148,10 @@ class Controller(NSObject):
         # Always stay visible: when there are no sessions we still show a
         # single dim "no sessions" row so the indicator never looks dead.
         self.view.sessions = load_sessions()
-        self.relayout()
+        if self.island:
+            self.recompute_island()  # attention may have changed; also relayouts
+        else:
+            self.relayout()
         if not self.visible:
             self.panel.orderFrontRegardless()
             self.visible = True
