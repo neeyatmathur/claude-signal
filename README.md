@@ -126,11 +126,12 @@ lamps. It's designed to be ambient, not distracting:
 - **Hover** → it expands into per-session rows: a flowing wave with the session
   name in front, plus the ✎ rename / ✕ dismiss controls and click-to-jump.
 
-Notch mode is the default when a notch is present. Switch between it and the
-classic lamp panel with the hover toggle (a mini-lamp button on the island, or
-a notch button in the classic panel's hover controls); the choice is saved to
-`~/.claude/signal/config.json` (`"mode"`). On external monitors / non-notched
-Macs it always uses the classic panel. Set `SIGNAL_NO_NOTCH=1` to force classic.
+The classic lamp panel is the **default**. Notch mode is opt-in: switch to it
+(and back) with the hover toggle — a notch button in the classic panel's hover
+controls, or the mini-lamp button on the island. The choice is saved to
+`~/.claude/signal/config.json` (`"mode"`). Notch mode works on **any Mac**: it
+uses the real notch when there is one, otherwise a synthetic notch at the
+top-center of the screen. Set `SIGNAL_NO_NOTCH=1` to disable notch mode entirely.
 
 ## Test without a real session
 

@@ -233,6 +233,26 @@ def detect_notch():
         return None
 
 
+def synthetic_notch():
+    """A faux notch centered at the top of the main display, for Macs without a
+    real one. Height = the menu-bar band, so the island reads as a notch tab.
+    Lets signal (wave) mode be the default everywhere. None if no screen."""
+    try:
+        s = NSScreen.mainScreen()
+        if s is None:
+            return None
+        f = s.frame()
+        vf = s.visibleFrame()
+        menubar = (f.origin.y + f.size.height) - (vf.origin.y + vf.size.height)
+        h = menubar if menubar > 0 else 24.0
+        w = 185.0
+        x = f.origin.x + (f.size.width - w) / 2.0
+        y = f.origin.y + f.size.height - h
+        return (x, y, w, h)
+    except Exception:
+        return None
+
+
 class SignalView(NSView):
     def initWithFrame_(self, frame):
         self = objc.super(SignalView, self).initWithFrame_(frame)
@@ -920,13 +940,18 @@ class Controller(NSObject):
         orientation = load_config().get("orientation")
         self.orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
 
-        # Notch "dynamic island" mode when the main display has a notch, unless
-        # explicitly disabled. Defaults on for notched displays; the user can
-        # switch to the classic lamp panel (persisted as config "mode").
-        self.notch = None if os.environ.get("SIGNAL_NO_NOTCH") else detect_notch()
+        # The classic lamp panel is the default on every Mac. The notch
+        # "dynamic island" wave is an opt-in the user can switch to (persisted
+        # as config "mode") — available on all Macs via a real notch when there
+        # is one, otherwise a synthetic notch at the top-center.
+        # SIGNAL_NO_NOTCH=1 makes notch mode unavailable entirely.
+        if os.environ.get("SIGNAL_NO_NOTCH"):
+            self.notch = None
+        else:
+            self.notch = detect_notch() or synthetic_notch()
         mode = load_config().get("mode")
         if mode not in ("notch", "lamp"):
-            mode = "notch" if self.notch is not None else "lamp"
+            mode = "lamp"  # classic lamp panel is the default everywhere
         self.island = mode == "notch" and self.notch is not None
         self.expanded = False
         self._island_cur = None  # cached (w, h) so we only re-frame on change
