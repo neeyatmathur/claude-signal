@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 #
-# Installer for the "signal" Claude Code traffic-light indicator.
+# Installer for the "signal" traffic-light indicator.
 #
 #   1. creates the runtime state dir (~/.claude/signal/sessions)
 #   2. builds a venv and installs pyobjc (for the GUI only)
-#   3. merges the hooks into ~/.claude/settings.json WITHOUT clobbering any
-#      existing hooks (e.g. the rtk PreToolUse/Bash hook). Backs up first.
+#   3. merges hooks into ~/.claude/settings.json (Claude Code)
+#   4. merges hooks into ~/.cursor/hooks.json (Cursor)
 #
-# Re-runnable: the hook merge is idempotent and self-updating.
+# Re-runnable: hook merges are idempotent and self-updating.
 
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SETTINGS="$HOME/.claude/settings.json"
+CLAUDE_SETTINGS="$HOME/.claude/settings.json"
+CURSOR_HOOKS="$HOME/.cursor/hooks.json"
 STATE_DIR="$HOME/.claude/signal/sessions"
 
 echo "==> signal installer"
@@ -31,21 +32,26 @@ echo "==> installing pyobjc (this can take a moment)"
 "$PROJECT_DIR/.venv/bin/pip" install --quiet --upgrade pip
 "$PROJECT_DIR/.venv/bin/pip" install --quiet -r "$PROJECT_DIR/requirements.txt"
 
-# 3. Merge hooks into ~/.claude/settings.json --------------------------------
-chmod +x "$PROJECT_DIR/signal_hook.py" "$PROJECT_DIR/start.command" 2>/dev/null || true
+# 3. Make scripts executable -------------------------------------------------
+chmod +x "$PROJECT_DIR/signal_hook.py" "$PROJECT_DIR/start.command" "$PROJECT_DIR/stop.command" "$PROJECT_DIR/uninstall.sh" 2>/dev/null || true
 
-PROJECT_DIR="$PROJECT_DIR" SETTINGS="$SETTINGS" /usr/bin/python3 <<'PYEOF'
+# 4. Merge hooks -------------------------------------------------------------
+PROJECT_DIR="$PROJECT_DIR" \
+CLAUDE_SETTINGS="$CLAUDE_SETTINGS" \
+CURSOR_HOOKS="$CURSOR_HOOKS" \
+/usr/bin/python3 <<'PYEOF'
 import json
 import os
 import shutil
 import time
 
 project_dir = os.environ["PROJECT_DIR"]
-settings_path = os.environ["SETTINGS"]
+claude_settings = os.environ["CLAUDE_SETTINGS"]
+cursor_hooks = os.environ["CURSOR_HOOKS"]
 base_cmd = "/usr/bin/python3 {}/signal_hook.py".format(project_dir)
 
-# event -> (matcher, state)
-EVENTS = {
+# --- Claude Code hooks (PascalCase events) ----------------------------------
+CLAUDE_EVENTS = {
     "SessionStart":     ("",  "idle"),
     "UserPromptSubmit": ("",  "amber"),
     "PreToolUse":       ("*", "amber"),
@@ -55,25 +61,24 @@ EVENTS = {
     "SessionEnd":       ("",  "end"),
 }
 
-# Load (or initialise) settings.
-if os.path.exists(settings_path):
-    with open(settings_path) as fh:
+if os.path.exists(claude_settings):
+    with open(claude_settings) as fh:
         settings = json.load(fh)
-    backup = "{}.bak.{}".format(settings_path, int(time.time()))
-    shutil.copy2(settings_path, backup)
-    print("==> backed up settings to {}".format(backup))
+    backup = "{}.bak.{}".format(claude_settings, int(time.time()))
+    shutil.copy2(claude_settings, backup)
+    print("==> backed up Claude settings to {}".format(backup))
 else:
-    os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+    os.makedirs(os.path.dirname(claude_settings), exist_ok=True)
     settings = {}
 
 hooks = settings.setdefault("hooks", {})
 
-for event, (matcher, state) in EVENTS.items():
+for event, (matcher, state) in CLAUDE_EVENTS.items():
     arr = hooks.get(event, [])
     if not isinstance(arr, list):
         arr = []
 
-    # Strip any previously-installed signal groups (so re-runs update cleanly),
+    # Strip any previously-installed signal groups (re-runs update cleanly),
     # while preserving every other hook (e.g. rtk's Bash hook).
     cleaned = []
     for group in arr:
@@ -91,11 +96,58 @@ for event, (matcher, state) in EVENTS.items():
     })
     hooks[event] = cleaned
 
-with open(settings_path, "w") as fh:
+with open(claude_settings, "w") as fh:
     json.dump(settings, fh, indent=2)
     fh.write("\n")
 
-print("==> hooks merged into {}".format(settings_path))
+print("==> Claude hooks merged into {}".format(claude_settings))
+
+# --- Cursor hooks (camelCase events) ----------------------------------------
+CURSOR_EVENTS = {
+    "sessionStart":         "idle",
+    "sessionEnd":           "end",
+    "beforeSubmitPrompt":   "amber",
+    "preToolUse":           "amber",
+    "postToolUse":          "amber",
+    "postToolUseFailure":   "notify",
+    "stop":                 "green",
+    "beforeShellExecution": "red",
+    "beforeMCPExecution":   "red",
+    "subagentStart":        "amber",
+    "subagentStop":         "green",
+}
+
+if os.path.exists(cursor_hooks):
+    with open(cursor_hooks) as fh:
+        cursor = json.load(fh)
+    backup = "{}.bak.{}".format(cursor_hooks, int(time.time()))
+    shutil.copy2(cursor_hooks, backup)
+    print("==> backed up Cursor hooks to {}".format(backup))
+else:
+    os.makedirs(os.path.dirname(cursor_hooks), exist_ok=True)
+    cursor = {"version": 1, "hooks": {}}
+
+cursor.setdefault("version", 1)
+chooks = cursor.setdefault("hooks", {})
+
+for event, state in CURSOR_EVENTS.items():
+    arr = chooks.get(event, [])
+    if not isinstance(arr, list):
+        arr = []
+
+    # Keep non-signal hooks; replace any previous signal entries.
+    kept = [
+        h for h in arr
+        if "signal_hook.py" not in (h.get("command") or "")
+    ]
+    kept.append({"command": "{} {}".format(base_cmd, state)})
+    chooks[event] = kept
+
+with open(cursor_hooks, "w") as fh:
+    json.dump(cursor, fh, indent=2)
+    fh.write("\n")
+
+print("==> Cursor hooks merged into {}".format(cursor_hooks))
 PYEOF
 
 echo ""
@@ -105,4 +157,6 @@ echo ""
 echo "    Optional alias (add to ~/.zshrc):"
 echo "      alias claude-signal='$PROJECT_DIR/.venv/bin/python $PROJECT_DIR/signal_app.py >/dev/null 2>&1 &'"
 echo ""
-echo "    Hooks apply to NEW Claude Code sessions started after this point."
+echo "    Hooks apply to NEW sessions started after this point:"
+echo "      - Claude Code: ~/.claude/settings.json"
+echo "      - Cursor:      ~/.cursor/hooks.json"

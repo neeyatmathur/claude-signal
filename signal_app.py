@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Floating "traffic light" indicator for Claude Code sessions.
+"""Floating "traffic light" indicator for Claude Code and Cursor sessions.
 
 Watches the per-session state files written by signal_hook.py and renders a
 small always-on-top panel pinned to the top-right of the screen, with one
 mini traffic light per active session:
 
-    amber (steady)  -> Claude is working
-    red   (blinks)  -> Claude needs permission / your attention
-    green (blinks)  -> Claude finished, response is ready
+    amber (steady)  -> Agent is working
+    red   (blinks)  -> Agent needs permission / your attention
+    green (blinks)  -> Agent finished, response is ready
 
 The panel is a non-activating NSPanel, so it never steals focus from whatever
 you are doing in other windows/tabs.
@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import time
 
@@ -57,6 +58,7 @@ from PyObjCTools import AppHelper
 STATE_DIR = os.path.expanduser("~/.claude/signal/sessions")
 CONFIG_PATH = os.path.expanduser("~/.claude/signal/config.json")
 STALE_SECONDS = 6 * 60 * 60  # drop sessions whose state hasn't updated in 6h
+CURSOR_STALE_SECONDS = 45 * 60  # prune idle Cursor rows sooner (orphan cleanup)
 # A "just finished" green (Stop) settles into a steady "ready" (your turn) after
 # this long untouched. Driven here, by file age, so steady-green works even when
 # the host doesn't emit the idle "waiting for your input" Notification — the
@@ -165,10 +167,19 @@ def load_sessions():
         except (OSError, ValueError):
             continue
         age = now - float(rec.get("ts", 0))
-        if age > STALE_SECONDS:
+        host = str(rec.get("host") or "claude")
+        state = rec.get("state", "idle")
+        stale_limit = STALE_SECONDS
+        if host == "cursor" and state in ("idle", "ready"):
+            stale_limit = CURSOR_STALE_SECONDS
+        if age > stale_limit:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
             continue
         # Promote a long-settled "just finished" green to steady "ready".
-        if rec.get("state") == "green" and age > GREEN_SETTLE_SECONDS:
+        if state == "green" and age > GREEN_SETTLE_SECONDS:
             rec["state"] = "ready"
         rec["_file"] = path  # so a per-row close button can remove it
         rec["folder"] = rec.get("label")  # keep the original folder name
@@ -178,6 +189,18 @@ def load_sessions():
         out.append(rec)
     out.sort(key=lambda r: (URGENCY.get(r.get("state"), 4), r.get("label", "")))
     return out
+
+
+def _header_text(sessions):
+    """Panel header reflecting which hosts are active."""
+    hosts = {str(r.get("host") or "claude") for r in sessions}
+    if hosts == {"cursor"}:
+        return "CURSOR"
+    if hosts == {"claude"}:
+        return "CLAUDE"
+    if len(hosts) > 1:
+        return "SIGNAL"
+    return "SIGNAL"
 
 
 def load_config():
@@ -473,8 +496,11 @@ class SignalView(NSView):
     def _label_display(self, rec):
         """The label string as drawn (truncated), so hit-tests match the text."""
         label = str(rec.get("label", "?"))
-        if len(label) > 16:
-            label = label[:15] + "…"
+        host = str(rec.get("host") or "claude")
+        prefix = "◇ " if host == "cursor" else "● "
+        label = prefix + label
+        if len(label) > 18:
+            label = label[:17] + "…"
         return label
 
     @objc.python_method
@@ -556,33 +582,144 @@ class SignalView(NSView):
 
     @objc.python_method
     def _jump_to_session(self, rec):
-        """Focus the terminal tab running this session (best-effort)."""
-        tty = str(rec.get("tty") or "")
+        """Focus the terminal tab or IDE running this session (best-effort)."""
+        host = str(rec.get("host") or "claude")
+        cwd = str(rec.get("cwd") or "").strip()
         term = str(rec.get("term_program") or "")
-        if term == "Apple_Terminal" and re.match(r"^/dev/ttys[0-9]+$", tty):
-            script = (
-                "on run argv\n"
-                " set theTty to item 1 of argv\n"
-                ' tell application "Terminal"\n'
-                "  activate\n"
-                "  repeat with w in windows\n"
-                "   repeat with t in tabs of w\n"
-                "    if tty of t is theTty then\n"
-                "     set selected of t to true\n"
-                "     set index of w to 1\n"
-                "     return\n"
-                "    end if\n"
-                "   end repeat\n"
-                "  end repeat\n"
-                " end tell\n"
-                "end run"
-            )
-            self._spawn(["osascript", "-e", script, tty])
+        tty = self._normalize_tty(str(rec.get("tty") or ""))
+        session_id = str(
+            rec.get("iterm_session_id")
+            or rec.get("term_session_id")
+            or ""
+        )
+
+        if host == "cursor":
+            if self._jump_cursor_ide(cwd):
+                return
+
+        if term == "Apple_Terminal" and tty:
+            if self._jump_apple_terminal(tty):
+                return
+
+        if term in ("iTerm.app", "iTerm2") and session_id:
+            if self._jump_iterm(session_id):
+                return
+
+        # Cursor and VS Code integrated terminals both report TERM_PROGRAM=vscode.
+        if term == "vscode":
+            prefer_cursor = host == "cursor" or bool(shutil.which("cursor"))
+            if self._jump_vscode_family(cwd, prefer_cursor=prefer_cursor):
+                return
+
+        if term == "WarpTerminal" and cwd:
+            if self._spawn(["open", "-a", "Warp", cwd]):
+                return
+
+        # tty without TERM_PROGRAM (some hosts omit it) — try Apple Terminal.
+        if tty and self._jump_apple_terminal(tty):
             return
-        # Fallback (no tty / non-Terminal host): reveal the project folder.
-        cwd = str(rec.get("cwd") or "")
+
+        # Generic fallbacks — never bare `open <dir>` (that opens Finder).
         if cwd:
-            self._spawn(["open", cwd])
+            if self._jump_cursor_ide(cwd):
+                return
+            if self._jump_vscode_ide(cwd):
+                return
+            if self._jump_terminal_app(cwd):
+                return
+
+    @objc.python_method
+    def _normalize_tty(self, tty):
+        if not tty:
+            return ""
+        if tty.startswith("/dev/"):
+            return tty
+        if re.match(r"^ttys[0-9]+$", tty):
+            return "/dev/" + tty
+        return tty
+
+    @objc.python_method
+    def _jump_apple_terminal(self, tty):
+        if not re.match(r"^/dev/ttys[0-9]+$", tty):
+            return False
+        script = (
+            "on run argv\n"
+            " set theTty to item 1 of argv\n"
+            ' tell application "Terminal"\n'
+            "  activate\n"
+            "  repeat with w in windows\n"
+            "   repeat with t in tabs of w\n"
+            "    if tty of t is theTty then\n"
+            "     set selected of t to true\n"
+            "     set index of w to 1\n"
+            "     return\n"
+            "    end if\n"
+            "   end repeat\n"
+            "  end repeat\n"
+            " end tell\n"
+            "end run"
+        )
+        return self._spawn(["osascript", "-e", script, tty])
+
+    @objc.python_method
+    def _jump_iterm(self, session_id):
+        if not session_id:
+            return False
+        script = (
+            "on run argv\n"
+            " set sessionId to item 1 of argv\n"
+            ' tell application "iTerm"\n'
+            "  activate\n"
+            "  repeat with w in windows\n"
+            "   repeat with t in tabs of w\n"
+            "    repeat with s in sessions of t\n"
+            "     if id of s is sessionId then\n"
+            "      select t\n"
+            "      select s\n"
+            "      return\n"
+            "     end if\n"
+            "    end repeat\n"
+            "   end repeat\n"
+            "  end repeat\n"
+            " end tell\n"
+            "end run"
+        )
+        return self._spawn(["osascript", "-e", script, session_id])
+
+    @objc.python_method
+    def _jump_cursor_ide(self, cwd):
+        if cwd and shutil.which("cursor"):
+            return self._spawn(["cursor", "-r", cwd])
+        if cwd:
+            return self._spawn(["open", "-a", "Cursor", cwd])
+        return self._spawn(["open", "-a", "Cursor"])
+
+    @objc.python_method
+    def _jump_vscode_ide(self, cwd):
+        if not cwd:
+            return False
+        if shutil.which("code"):
+            return self._spawn(["code", "-r", cwd])
+        return self._spawn(["open", "-a", "Visual Studio Code", cwd])
+
+    @objc.python_method
+    def _jump_vscode_family(self, cwd, prefer_cursor=True):
+        if not cwd:
+            return False
+        if prefer_cursor:
+            if shutil.which("cursor"):
+                return self._spawn(["cursor", "-r", cwd])
+            if self._spawn(["open", "-a", "Cursor", cwd]):
+                return True
+        return self._jump_vscode_ide(cwd)
+
+    @objc.python_method
+    def _jump_terminal_app(self, cwd):
+        """Last-resort: open a real terminal app at the project, not Finder."""
+        for app in ("iTerm", "Terminal"):
+            if self._spawn(["open", "-a", app, cwd]):
+                return True
+        return False
 
     @objc.python_method
     def _spawn(self, argv):
@@ -590,8 +727,9 @@ class SignalView(NSView):
             subprocess.Popen(
                 argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
+            return True
         except OSError:
-            pass
+            return False
 
     @objc.python_method
     def _draw_light(self, rect, state, horizontal=None):
@@ -870,7 +1008,7 @@ class SignalView(NSView):
             NSFontAttributeName: NSFont.boldSystemFontOfSize_(10),
             NSForegroundColorAttributeName: HEADER_TEXT,
         }
-        self._draw_centered("CLAUDE", h - PAD - 12, header_attrs)
+        self._draw_centered(_header_text(self.sessions), h - PAD - 12, header_attrs)
 
         # Hover-revealed window controls in the top-right corner.
         if self.hover:

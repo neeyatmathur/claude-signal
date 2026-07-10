@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Claude Code hook entrypoint for the "signal" traffic-light indicator.
+"""Hook entrypoint for the "signal" traffic-light indicator.
 
-Reads the hook JSON payload from stdin and writes a tiny per-session state
-file that the floating UI (signal_app.py) watches.
+Works with both Claude Code (~/.claude/settings.json) and Cursor (~/.cursor/hooks.json).
+Reads the hook JSON payload from stdin and writes a per-session state file that the
+floating UI (signal_app.py) watches.
 
-Usage (wired up via ~/.claude/settings.json hooks):
+Usage:
     /usr/bin/python3 signal_hook.py <state>
 
-where <state> is one of: idle | amber | red | green | end
+where <state> is one of: idle | amber | red | green | ready | notify | end
 
 Design notes:
 - Dependency-free (stdlib only) so it runs under the system /usr/bin/python3
   with zero setup — hooks must never need a venv.
 - Never raises: any failure is swallowed and we always exit 0, so a broken
-  indicator can never disrupt a Claude Code session.
+  indicator can never disrupt an agent session.
 - Writes are atomic (temp file + os.replace) so the UI never reads a
   half-written file.
 """
@@ -27,6 +28,26 @@ import time
 
 # State files live outside the project repo, user-global and untracked.
 STATE_DIR = os.path.expanduser("~/.claude/signal/sessions")
+
+# Cursor lifecycle events (camelCase) vs Claude (PascalCase).
+_CURSOR_EVENTS = {
+    "sessionstart",
+    "sessionend",
+    "beforesubmitprompt",
+    "pretooluse",
+    "posttooluse",
+    "posttoolusefailure",
+    "beforeshellexecution",
+    "aftershellexecution",
+    "beforemcpexecution",
+    "aftermcpexecution",
+    "subagentstart",
+    "subagentstop",
+    "stop",
+    "precompact",
+    "afteragentresponse",
+    "afteragentthought",
+}
 
 
 def main() -> None:
@@ -47,46 +68,43 @@ def main() -> None:
         except Exception:
             payload = {}
 
-    session_id = str(payload.get("session_id") or "unknown")
-    cwd = str(payload.get("cwd") or os.getcwd())
+    event = str(payload.get("hook_event_name") or "")
+    host = _detect_host(payload, event)
+    session_id = _session_id(payload)
+    cwd = _cwd(payload)
     label = os.path.basename(cwd.rstrip("/")) or cwd
 
-    # Terminal identity, so the UI can click-to-jump to this session's tab.
-    # The hook itself has no controlling tty (Claude spawns hooks detached), so
-    # we climb the parent process chain to the terminal-attached process and use
-    # its tty — which is exactly what Terminal's AppleScript exposes per tab.
+    # Terminal identity, so the UI can click-to-jump to this session's tab/IDE.
+    # The hook itself has no controlling tty (hooks run detached), so we climb
+    # the parent process chain to the terminal-attached process and use its tty.
     term_program = os.environ.get("TERM_PROGRAM") or ""
     term_session_id = os.environ.get("TERM_SESSION_ID") or ""
+    iterm_session_id = os.environ.get("ITERM_SESSION_ID") or ""
     tty = _terminal_tty()
 
-    # The Notification event fires both for permission prompts AND for the
-    # "waiting for your input" idle prompt. Classify by message so an idle
-    # session shows green (ready/your turn), not red (needs permission).
-    event = str(payload.get("hook_event_name") or "")
-    if event == "Notification" or state == "notify":
-        msg = str(payload.get("message") or "").lower()
-        needs_permission = any(
-            kw in msg
-            for kw in ("permission", "approve", "wants to", "allow", "grant", "needs your")
-        )
-        # permission -> red; idle/waiting-for-input -> steady green ("ready")
-        state = "red" if needs_permission else "ready"
+    state = _normalize_state(state, event, payload, host)
 
     # On session start, make sure the floating panel is running so the
-    # indicator appears automatically with any Claude session — no manual
-    # `start.command`. Idempotent and detached; never blocks the session.
-    if event == "SessionStart" or state == "idle":
+    # indicator appears automatically — no manual `start.command`.
+    if event.lower() in ("sessionstart",) or state == "idle":
         _maybe_launch_app()
 
     os.makedirs(STATE_DIR, exist_ok=True)
-    target = os.path.join(STATE_DIR, _safe_name(session_id) + ".json")
+    target = os.path.join(STATE_DIR, _safe_name(host, session_id) + ".json")
 
-    # SessionEnd removes the row entirely.
+    # SessionEnd / aborted stop removes the row entirely.
     if state == "end":
         try:
             os.remove(target)
         except FileNotFoundError:
             pass
+        # Also remove legacy files keyed only by session id (pre-dual-host).
+        legacy = os.path.join(STATE_DIR, _safe_name("", session_id) + ".json")
+        if legacy != target:
+            try:
+                os.remove(legacy)
+            except FileNotFoundError:
+                pass
         return
 
     record = {
@@ -94,31 +112,123 @@ def main() -> None:
         "cwd": cwd,
         "label": label,
         "session_id": session_id,
-        "event": str(payload.get("hook_event_name") or ""),
+        "host": host,
+        "event": event,
         "ts": time.time(),
     }
     if term_program:
         record["term_program"] = term_program
     if term_session_id:
         record["term_session_id"] = term_session_id
+    if iterm_session_id:
+        record["iterm_session_id"] = iterm_session_id
     if tty:
         record["tty"] = tty
+    if host == "cursor":
+        roots = payload.get("workspace_roots")
+        if isinstance(roots, list) and roots:
+            record["workspace_roots"] = roots
 
     tmp = target + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(record, fh)
     os.replace(tmp, target)
 
+    # Drop legacy single-key files from before dual-host support.
+    legacy = os.path.join(STATE_DIR, _safe_name("", session_id) + ".json")
+    if legacy != target:
+        try:
+            os.remove(legacy)
+        except FileNotFoundError:
+            pass
 
-def _safe_name(session_id: str) -> str:
-    """Make a session id safe to use as a filename."""
-    return "".join(c if (c.isalnum() or c in "-_") else "_" for c in session_id)[:128]
+
+def _detect_host(payload, event):
+    """Return 'cursor' or 'claude' based on the hook payload shape."""
+    if payload.get("cursor_version"):
+        return "cursor"
+    if payload.get("conversation_id") and not payload.get("session_id"):
+        return "cursor"
+    if event.lower() in _CURSOR_EVENTS:
+        return "cursor"
+    return "claude"
 
 
-def _maybe_launch_app() -> None:
+def _session_id(payload):
+    """Stable per-session id across both hosts."""
+    return str(
+        payload.get("conversation_id")
+        or payload.get("session_id")
+        or "unknown"
+    )
+
+
+def _cwd(payload):
+    """Best-effort working directory / workspace root."""
+    if payload.get("cwd"):
+        return str(payload["cwd"])
+    roots = payload.get("workspace_roots")
+    if isinstance(roots, list) and roots:
+        return str(roots[0])
+    return os.getcwd()
+
+
+def _normalize_state(state, event, payload, host):
+    """Map host-specific lifecycle events to the shared light states."""
+    event_l = event.lower()
+
+    # Claude Notification: permission vs idle prompt.
+    if event == "Notification" or state == "notify":
+        if host == "cursor":
+            failure = str(payload.get("failure_type") or "").lower()
+            if failure == "permission_denied":
+                return "red"
+            return "amber"
+        msg = str(payload.get("message") or "").lower()
+        needs_permission = any(
+            kw in msg
+            for kw in ("permission", "approve", "wants to", "allow", "grant", "needs your")
+        )
+        return "red" if needs_permission else "ready"
+
+    # Cursor stop: completed -> green blink; aborted -> remove session.
+    if event_l == "stop" or state == "green":
+        status = str(payload.get("status") or "").lower()
+        if status == "aborted":
+            return "end"
+        return "green"
+
+    # Cursor sessionEnd: always remove the row.
+    if event_l == "sessionend" or state == "end":
+        reason = str(payload.get("reason") or "").lower()
+        if reason in ("aborted", "user_close", "window_close", "error"):
+            return "end"
+        if host == "cursor":
+            return "end"
+        return "end"
+
+    # Cursor permission gates fire right before a prompt may appear.
+    if event_l in ("beforeshellexecution", "beforemcpexecution"):
+        return "red"
+
+    # Subagent finished — parent may still be running; flash green briefly.
+    if event_l == "subagentstop":
+        return "green"
+
+    return state
+
+
+def _safe_name(host, session_id):
+    """Make a host+session id safe to use as a filename."""
+    prefix = host if host in ("claude", "cursor") else "unknown"
+    sid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in session_id)[:96]
+    return f"{prefix}_{sid}"
+
+
+def _maybe_launch_app():
     """Launch the floating panel if it isn't already running.
 
-    Called on SessionStart so the indicator auto-appears with any Claude
+    Called on SessionStart so the indicator auto-appears with any agent
     session. Idempotent (pgrep guard) and fully detached (new session, no
     controlling tty) so it survives this hook process exiting. Never raises.
 
@@ -159,7 +269,7 @@ def _maybe_launch_app() -> None:
 _TTY_RE = re.compile(r"^ttys[0-9]+$")
 
 
-def _ps(field: str, pid: int) -> str:
+def _ps(field, pid):
     """Read a single ps field for a pid, e.g. 'tty=' or 'ppid='."""
     out = subprocess.run(
         ["ps", "-o", field, "-p", str(pid)],
@@ -174,12 +284,11 @@ def _terminal_tty():
     """Climb the parent process chain to find the terminal's tty.
 
     Hooks run without a controlling terminal, so we walk up from our parent
-    (typically the `claude` process, which is attached to the terminal) until
-    we hit a real ttys device. Returns '/dev/ttysNNN' or None — never raises.
+    until we hit a real ttys device. Returns '/dev/ttysNNN' or None.
     """
     try:
         pid = os.getppid()
-        for _ in range(12):
+        for _ in range(24):
             if pid <= 1:
                 break
             tty = _ps("tty=", pid)

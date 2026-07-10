@@ -1,49 +1,49 @@
-# signal — a traffic light for Claude Code
+# signal — a traffic light for Claude Code and Cursor
 
-**The problem:** when Claude Code is working, you have to keep watching the
-terminal to know if it's still busy, stuck waiting for permission, or done. That
-gets worse with several sessions at once.
+**The problem:** when Claude Code or Cursor agents are working, you have to keep
+watching the terminal or editor to know if they're still busy, stuck waiting for
+permission, or done. That gets worse with several sessions at once.
 
 **signal** shows each session's state as a color in the corner of your screen,
 so you can work on something else and just glance over: amber = working, red =
 needs you, green = done. You only switch back when a light says it's time.
 
 A small always-on-top indicator pinned to the top-right of your Mac screen that
-shows, **per Claude Code session**, what each one is doing right now:
+shows, **per agent session**, what each one is doing right now:
 
 | Light | Meaning |
 |-------|---------|
-| 🟡 **amber** (steady) | Claude is working / processing |
-| 🔴 **red** (blinking) | Claude needs permission |
-| 🟢 **green** (blinking) | Claude just finished — response is ready |
+| 🟡 **amber** (steady) | Agent is working / processing |
+| 🔴 **red** (blinking) | Agent needs permission |
+| 🟢 **green** (blinking) | Agent just finished — response is ready |
 | 🟢 **green** (steady) | Idle, waiting for your next input |
 
-Each running session gets its own row, labeled by its project folder, so when
-you're juggling several sessions (or working in another tab) you can glance at
-the corner and see which one needs you. The panel never steals focus.
+Each running session gets its own row, labeled by its project folder (● = Claude,
+◇ = Cursor), so when you're juggling several sessions you can glance at the
+corner and see which one needs you. The panel never steals focus.
 
 > **Requirements:** macOS · Python 3 (the system `/usr/bin/python3` is fine — `install.sh` builds the venv).
 
 ## How it works
 
-Claude Code [hooks](https://code.claude.com/docs/en/hooks) fire on lifecycle
-events. A tiny hook script writes a per-session state file; a floating PyObjC
-panel watches those files and draws the lights.
+Both Claude Code and Cursor [hooks](https://code.claude.com/docs/en/hooks) fire
+on lifecycle events. A tiny hook script writes a per-session state file; a
+floating PyObjC panel watches those files and draws the lights.
 
 ```
-Claude session ─(hook)→ signal_hook.py → ~/.claude/signal/sessions/<id>.json
-                                                  │ (polled 4×/sec)
-                                                  ▼
-                                          signal_app.py (floating panel)
+Claude / Cursor session ─(hook)→ signal_hook.py → ~/.claude/signal/sessions/<host>_<id>.json
+                                                              │ (polled 4×/sec)
+                                                              ▼
+                                                      signal_app.py (floating panel)
 ```
 
 | Hook event | Light |
 |---|---|
-| `SessionStart` | dim (idle) |
-| `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | amber |
-| `Notification` (permission / idle) | red |
-| `Stop` | green |
-| `SessionEnd` | row removed |
+| `SessionStart` / `sessionStart` | dim (idle) |
+| `UserPromptSubmit` / `beforeSubmitPrompt`, `PreToolUse` / `preToolUse`, `PostToolUse` / `postToolUse` | amber |
+| `Notification` (Claude) / `beforeShellExecution` / `beforeMCPExecution` (Cursor) | red |
+| `Stop` / `stop` (completed) | green |
+| `Stop` / `stop` (aborted) / `SessionEnd` / `sessionEnd` | row removed |
 
 ## Install
 
@@ -52,10 +52,12 @@ bash install.sh
 ```
 
 This creates `~/.claude/signal/sessions/`, builds a `.venv` with pyobjc, and
-**merges** the hooks into `~/.claude/settings.json` (existing hooks such as the
-`rtk` Bash hook are preserved; a timestamped backup is made first).
+**merges** hooks into both `~/.claude/settings.json` (Claude Code) and
+`~/.cursor/hooks.json` (Cursor). Existing hooks such as the `rtk` Bash hook are
+preserved; timestamped backups are made first.
 
-Hooks take effect for **new** Claude Code sessions started afterward.
+Hooks take effect for **new** sessions started afterward (restart Cursor if its
+hooks were just installed).
 
 ## Run
 
@@ -105,11 +107,14 @@ saved to `~/.claude/signal/config.json` and restored on the next launch.
 
 ### Click to jump to a session
 
-Click a session's light to jump straight to the terminal it's running in. This
-works for **Apple Terminal** (the indicator records each session's tty and uses
-AppleScript to select that exact tab and raise its window). For other hosts —
-iTerm2, VS Code, the Claude Code desktop app — it falls back to opening the
-session's project folder in Finder.
+Click a session's light to jump straight to where it's running:
+
+- **Apple Terminal** — selects the exact tab via tty (AppleScript).
+- **iTerm2** — focuses the session via `ITERM_SESSION_ID`.
+- **Cursor / VS Code integrated terminal** — reuses the IDE window for that
+  project (`cursor -r <cwd>` or `code -r <cwd>`).
+- **Cursor agent sessions** — opens or focuses Cursor for the workspace.
+- **Fallback** — opens iTerm or Terminal at the project path (never Finder).
 
 ### Notch mode (dynamic island)
 
@@ -145,12 +150,23 @@ stacked rows. Run with `end` to remove a row.
 
 ## Uninstall
 
-Restore the most recent `~/.claude/settings.json.bak.*` backup (or delete the
-`signal_hook.py` hook entries), then `rm -rf ~/.claude/signal` and this folder.
+```bash
+bash uninstall.sh
+```
+
+This stops the indicator, removes `signal_hook.py` entries from both
+`~/.claude/settings.json` and `~/.cursor/hooks.json` (other hooks such as `rtk`
+are preserved), deletes `~/.claude/signal` (session state and UI config), and
+leaves timestamped `.bak.*` copies of the hook files before editing them.
+
+The project folder itself is not deleted — remove your clone manually if you
+no longer need the source. To reinstall later, run `bash install.sh` again.
 
 ## Files
 
 - `signal_hook.py` — dependency-free hook entrypoint (system python3)
 - `signal_app.py` — floating PyObjC traffic-light UI
 - `install.sh` — venv + idempotent hook merge
+- `uninstall.sh` — stop app, remove hooks, clear state
 - `start.command` — manual launcher
+- `stop.command` — quit the indicator
