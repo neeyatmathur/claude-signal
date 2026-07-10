@@ -98,13 +98,7 @@ def main() -> None:
             os.remove(target)
         except FileNotFoundError:
             pass
-        # Also remove legacy files keyed only by session id (pre-dual-host).
-        legacy = os.path.join(STATE_DIR, _safe_name("", session_id) + ".json")
-        if legacy != target:
-            try:
-                os.remove(legacy)
-            except FileNotFoundError:
-                pass
+        _remove_legacy(session_id, target)
         return
 
     record = {
@@ -134,13 +128,7 @@ def main() -> None:
         json.dump(record, fh)
     os.replace(tmp, target)
 
-    # Drop legacy single-key files from before dual-host support.
-    legacy = os.path.join(STATE_DIR, _safe_name("", session_id) + ".json")
-    if legacy != target:
-        try:
-            os.remove(legacy)
-        except FileNotFoundError:
-            pass
+    _remove_legacy(session_id, target)
 
 
 def _detect_host(payload, event):
@@ -149,7 +137,11 @@ def _detect_host(payload, event):
         return "cursor"
     if payload.get("conversation_id") and not payload.get("session_id"):
         return "cursor"
-    if event.lower() in _CURSOR_EVENTS:
+    # Event-name fallback only when no Claude session_id is present. Claude
+    # events are PascalCase (SessionStart) and Cursor's are camelCase
+    # (sessionStart); .lower() collapses that distinction, so without this
+    # guard most Claude events would be misclassified as cursor.
+    if not payload.get("session_id") and event.lower() in _CURSOR_EVENTS:
         return "cursor"
     return "claude"
 
@@ -223,6 +215,26 @@ def _safe_name(host, session_id):
     prefix = host if host in ("claude", "cursor") else "unknown"
     sid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in session_id)[:96]
     return f"{prefix}_{sid}"
+
+
+def _remove_legacy(session_id, target):
+    """Delete state files from formats that predate the current host-prefix
+    scheme, so upgrading users don't accumulate ghost rows.
+
+    Two older layouts existed:
+      - "<session_id>.json"          (bare, earliest)
+      - "unknown_<session_id>.json"  (pre-dual-host _safe_name)
+    Never touch `target` (the file we just wrote/removed for this session).
+    """
+    sid = "".join(c if (c.isalnum() or c in "-_") else "_" for c in session_id)[:96]
+    for name in (sid + ".json", _safe_name("", session_id) + ".json"):
+        path = os.path.join(STATE_DIR, name)
+        if path == target:
+            continue
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 def _maybe_launch_app():
