@@ -142,6 +142,13 @@ STATE_LAMP = {"red": "red", "amber": "amber", "green": "green", "ready": "green"
 STEADY_STATES = {"amber", "ready"}  # lit but not blinking; red/green blink
 URGENCY = {"red": 0, "amber": 1, "green": 2, "ready": 3, "idle": 4}
 
+# A small cue when a session's status changes, keyed by the state it enters.
+# "ready" (a settle of green) and "idle" stay silent — they aren't fresh events.
+# If several sessions change in one poll, the most urgent new state wins so we
+# play at most one sound. Disable via config {"sound": false} or SIGNAL_NO_SOUND.
+SYSTEM_SOUNDS_DIR = "/System/Library/Sounds"
+STATE_SOUND = {"red": "Funk", "green": "Glass", "amber": "Pop"}
+
 
 def load_sessions():
     """Read all live session state files, newest-relevant first."""
@@ -642,49 +649,93 @@ class SignalView(NSView):
     def _jump_apple_terminal(self, tty):
         if not re.match(r"^/dev/ttys[0-9]+$", tty):
             return False
+        # Find the tab by tty FIRST, then raise only that one window. We
+        # deliberately don't `activate` up front: it would fire even when the
+        # tty no longer matches any tab, raising Terminal for a dead session.
+        # Making the matched window index 1 before activating is what keeps a
+        # click focused on that one session instead of every window at once.
+        #
+        # Iterate windows BY INDEX with a per-window `try`: Terminal's AppleScript
+        # window list contains un-scriptable phantom entries (native full-screen
+        # windows add one), and `tabs of w` on those raises -1728. A bare
+        # `repeat with w in windows` aborts the whole script there, so every tab
+        # after the phantom became unreachable and clicking did nothing at all.
         script = (
             "on run argv\n"
             " set theTty to item 1 of argv\n"
+            " set found to false\n"
             ' tell application "Terminal"\n'
-            "  activate\n"
-            "  repeat with w in windows\n"
-            "   repeat with t in tabs of w\n"
-            "    if tty of t is theTty then\n"
-            "     set selected of t to true\n"
-            "     set index of w to 1\n"
-            "     return\n"
-            "    end if\n"
-            "   end repeat\n"
+            "  set winCount to count of windows\n"
+            "  repeat with i from 1 to winCount\n"
+            "   try\n"
+            "    set w to window i\n"
+            "    repeat with t in tabs of w\n"
+            "     if (tty of t) is theTty then\n"
+            "      set selected of t to true\n"
+            "      try\n"
+            "       set index of w to 1\n"
+            "      end try\n"
+            "      set found to true\n"
+            "      exit repeat\n"
+            "     end if\n"
+            "    end repeat\n"
+            "   end try\n"
+            "   if found then exit repeat\n"
             "  end repeat\n"
+            # `activate` (not System Events AXRaise) is what switches Spaces to a
+            # native full-screen window; AXRaise targeted "window 1" of the AX
+            # process, which is not reliably the matched window.
+            "  if found then activate\n"
             " end tell\n"
+            ' if not found then return "missing"\n'
+            ' return "found"\n'
             "end run"
         )
-        return self._spawn(["osascript", "-e", script, tty])
+        return self._run_jump_script(script, tty)
 
     @objc.python_method
     def _jump_iterm(self, session_id):
         if not session_id:
             return False
+        # Same principle as Apple Terminal: locate the session first and only
+        # bring its own window/tab forward, so a single click never raises every
+        # iTerm window at once. The per-window `try` is there for the same reason
+        # too — one un-scriptable window must not abort the search for the rest.
         script = (
             "on run argv\n"
             " set sessionId to item 1 of argv\n"
+            " set target to missing value\n"
             ' tell application "iTerm"\n'
-            "  activate\n"
-            "  repeat with w in windows\n"
-            "   repeat with t in tabs of w\n"
-            "    repeat with s in sessions of t\n"
-            "     if id of s is sessionId then\n"
-            "      select t\n"
-            "      select s\n"
-            "      return\n"
-            "     end if\n"
+            "  set winCount to count of windows\n"
+            "  repeat with i from 1 to winCount\n"
+            "   try\n"
+            "    set w to window i\n"
+            "    repeat with t in tabs of w\n"
+            "     repeat with s in sessions of t\n"
+            "      if (id of s) is sessionId then\n"
+            "       set target to w\n"
+            "       select t\n"
+            "       select s\n"
+            "       exit repeat\n"
+            "      end if\n"
+            "     end repeat\n"
+            "     if target is not missing value then exit repeat\n"
             "    end repeat\n"
-            "   end repeat\n"
+            "   end try\n"
+            "   if target is not missing value then exit repeat\n"
             "  end repeat\n"
+            "  if target is not missing value then\n"
+            "   try\n"
+            "    select target\n"
+            "   end try\n"
+            "   activate\n"
+            "  end if\n"
             " end tell\n"
+            ' if target is missing value then return "missing"\n'
+            ' return "found"\n'
             "end run"
         )
-        return self._spawn(["osascript", "-e", script, session_id])
+        return self._run_jump_script(script, session_id)
 
     @objc.python_method
     def _jump_cursor_ide(self, cwd):
@@ -720,6 +771,27 @@ class SignalView(NSView):
             if self._spawn(["open", "-a", app, cwd]):
                 return True
         return False
+
+    @objc.python_method
+    def _run_jump_script(self, script, arg):
+        """Run a tab-locating AppleScript and report whether it actually hit.
+
+        Unlike _spawn (fire-and-forget), this waits for the verdict: the script
+        prints "found" only when it selected a real tab. `_spawn` returned True
+        even when osascript died, so a failed jump reported success and
+        suppressed every fallback in _jump_to_session. Runs on the main thread,
+        so keep the timeout short.
+        """
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script, arg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0 and proc.stdout.strip() == "found"
 
     @objc.python_method
     def _spawn(self, argv):
@@ -1075,6 +1147,14 @@ class Controller(NSObject):
         self.positioned = False  # becomes True after first top-right placement
         self.blink_on = True
         self.collapsed = False
+        # Per-session last-seen state, so onPoll_ can detect status changes and
+        # play a short cue. Seeded on the first poll (no sound for sessions that
+        # already exist at launch — only for changes after that).
+        self.prev_states = {}
+        self.sound_enabled = (
+            not os.environ.get("SIGNAL_NO_SOUND")
+            and bool(load_config().get("sound", True))
+        )
         orientation = load_config().get("orientation")
         self.orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
 
@@ -1307,10 +1387,47 @@ class Controller(NSObject):
         self.relayout()
         self.view.setNeedsDisplay_(True)
 
+    @objc.python_method
+    def _play_status_sounds(self, sessions):
+        """Play a short cue when any session's state changes.
+
+        Compares each live session's state against what it was on the previous
+        poll. First sighting (no prior state) is silent, so launching the app
+        with sessions already running doesn't fire a burst. If several change at
+        once, the most urgent new state wins — at most one sound per poll.
+        """
+        best = None
+        new_prev = {}
+        for rec in sessions:
+            sid = str(rec.get("session_id") or "")
+            if not sid:
+                continue
+            state = rec.get("state")
+            new_prev[sid] = state
+            prev = self.prev_states.get(sid)
+            if prev is not None and state != prev and state in STATE_SOUND:
+                if best is None or URGENCY.get(state, 9) < URGENCY.get(best, 9):
+                    best = state
+        self.prev_states = new_prev
+        if best is not None and self.sound_enabled:
+            self._play_sound(STATE_SOUND[best])
+
+    @objc.python_method
+    def _play_sound(self, name):
+        """Fire-and-forget system sound via afplay (respects system volume)."""
+        path = os.path.join(SYSTEM_SOUNDS_DIR, name + ".aiff")
+        try:
+            subprocess.Popen(
+                ["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+        except OSError:
+            pass
+
     def onPoll_(self, _timer):
         # Always stay visible: when there are no sessions we still show a
         # single dim "no sessions" row so the indicator never looks dead.
         self.view.sessions = load_sessions()
+        self._play_status_sounds(self.view.sessions)
         if self.island:
             self.recompute_island()  # attention may have changed; also relayouts
         else:

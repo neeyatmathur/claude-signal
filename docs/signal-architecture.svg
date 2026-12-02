@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" role="img" aria-labelledby="title desc">
+  <title id="title">Signal Architecture Flow</title>
+  <desc id="desc">Technical architecture diagram showing Claude Code hook events flowing through signal_hook.py into session JSON files, then signal_app.py polling those files and rendering a macOS floating panel.</desc>
+  <defs>
+    <style>
+      .bg { fill: #f7f8fb; }
+      .lane { fill: #ffffff; stroke: #d9dee8; stroke-width: 2; }
+      .lane-title { font: 700 18px Arial, sans-serif; fill: #263042; }
+      .box { fill: #ffffff; stroke: #27364f; stroke-width: 2.2; rx: 12; }
+      .box-blue { fill: #edf5ff; stroke: #2867b2; }
+      .box-green { fill: #edf9f2; stroke: #23834d; }
+      .box-orange { fill: #fff4e6; stroke: #b96812; }
+      .box-purple { fill: #f4efff; stroke: #6f42c1; }
+      .store { fill: #ffffff; stroke: #27364f; stroke-width: 2.2; }
+      .warn { fill: #fff7ed; stroke: #c2410c; stroke-width: 2; stroke-dasharray: 7 5; rx: 12; }
+      .title { font: 700 30px Arial, sans-serif; fill: #172033; }
+      .subtitle { font: 400 16px Arial, sans-serif; fill: #566176; }
+      .label { font: 700 16px Arial, sans-serif; fill: #1d2738; }
+      .small { font: 400 13px Arial, sans-serif; fill: #465268; }
+      .tiny { font: 400 12px Arial, sans-serif; fill: #566176; }
+      .arrow { stroke: #27364f; stroke-width: 2.4; fill: none; marker-end: url(#arrowhead); }
+      .arrow-muted { stroke: #68758a; stroke-width: 2.1; fill: none; marker-end: url(#arrowhead-muted); }
+      .arrow-red { stroke: #b42318; stroke-width: 2.2; fill: none; marker-end: url(#arrowhead-red); }
+      .dashed { stroke-dasharray: 8 6; }
+      .pill-red { fill: #fee2e2; stroke: #dc2626; }
+      .pill-amber { fill: #fef3c7; stroke: #d97706; }
+      .pill-green { fill: #dcfce7; stroke: #16a34a; }
+      .pill-text { font: 700 12px Arial, sans-serif; fill: #263042; }
+      .mono { font: 400 13px Menlo, Consolas, monospace; fill: #334155; }
+    </style>
+    <marker id="arrowhead" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#27364f" />
+    </marker>
+    <marker id="arrowhead-muted" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#68758a" />
+    </marker>
+    <marker id="arrowhead-red" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#b42318" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1280" height="760"/>
+
+  <text x="48" y="54" class="title">Signal: Claude Code traffic-light architecture</text>
+  <text x="48" y="82" class="subtitle">Hook events become small JSON state files. The macOS app polls those files and draws the floating status panel.</text>
+
+  <rect x="40" y="120" width="360" height="560" class="lane"/>
+  <text x="62" y="152" class="lane-title">1. Claude Code side</text>
+
+  <rect x="460" y="120" width="360" height="560" class="lane"/>
+  <text x="482" y="152" class="lane-title">2. Local signal state</text>
+
+  <rect x="880" y="120" width="360" height="560" class="lane"/>
+  <text x="902" y="152" class="lane-title">3. macOS UI side</text>
+
+  <rect x="82" y="188" width="276" height="86" class="box box-blue"/>
+  <text x="106" y="220" class="label">Claude Code session</text>
+  <text x="106" y="244" class="small">User prompt, tools, notifications,</text>
+  <text x="106" y="263" class="small">stop, and session end events</text>
+
+  <rect x="82" y="330" width="276" height="86" class="box box-blue"/>
+  <text x="106" y="362" class="label">Claude hooks config</text>
+  <text x="106" y="386" class="mono">~/.claude/settings.json</text>
+  <text x="106" y="405" class="small">Runs signal_hook.py with a state</text>
+
+  <rect x="82" y="492" width="276" height="108" class="box box-green"/>
+  <text x="106" y="524" class="label">signal_hook.py</text>
+  <text x="106" y="548" class="small">Reads hook JSON from stdin</text>
+  <text x="106" y="567" class="small">Extracts session_id, cwd, tty</text>
+  <text x="106" y="586" class="small">Classifies state and writes JSON</text>
+
+  <rect x="492" y="190" width="296" height="134" class="store"/>
+  <path d="M492 214 C492 181,788 181,788 214" fill="#edf9f2" stroke="#27364f" stroke-width="2.2"/>
+  <text x="526" y="228" class="label">Session state files</text>
+  <text x="526" y="256" class="mono">~/.claude/signal/sessions/</text>
+  <text x="526" y="282" class="small">One JSON file per Claude session</text>
+  <text x="526" y="303" class="small">state, cwd, label, session_id, tty, ts</text>
+
+  <rect x="532" y="365" width="216" height="66" class="pill-amber" rx="16"/>
+  <text x="563" y="392" class="pill-text">amber = working</text>
+  <text x="563" y="413" class="tiny">tool running or prompt submitted</text>
+
+  <rect x="532" y="450" width="216" height="66" class="pill-red" rx="16"/>
+  <text x="573" y="477" class="pill-text">red = needs you</text>
+  <text x="573" y="498" class="tiny">permission or approval prompt</text>
+
+  <rect x="532" y="535" width="216" height="66" class="pill-green" rx="16"/>
+  <text x="568" y="562" class="pill-text">green = done or ready</text>
+  <text x="568" y="583" class="tiny">response ready or waiting input</text>
+
+  <rect x="918" y="188" width="284" height="96" class="box box-purple"/>
+  <text x="944" y="220" class="label">signal_app.py</text>
+  <text x="944" y="244" class="small">Polls session files every 0.25s</text>
+  <text x="944" y="263" class="small">Sorts sessions by urgency</text>
+
+  <rect x="918" y="342" width="284" height="104" class="box box-orange"/>
+  <text x="944" y="374" class="label">Floating panel</text>
+  <text x="944" y="398" class="small">Traffic lights or notch island</text>
+  <text x="944" y="417" class="small">Hover controls: rename, dismiss, mode</text>
+
+  <rect x="918" y="505" width="284" height="86" class="box box-purple"/>
+  <text x="944" y="537" class="label">Click actions</text>
+  <text x="944" y="561" class="small">Apple Terminal: focus tab by tty</text>
+  <text x="944" y="580" class="small">Fallback: open cwd in Finder</text>
+
+  <rect x="918" y="622" width="284" height="42" class="store"/>
+  <text x="944" y="648" class="mono">~/.claude/signal/config.json</text>
+
+  <rect x="470" y="636" width="335" height="62" class="warn"/>
+  <text x="494" y="663" class="label">Trust boundary to harden</text>
+  <text x="494" y="684" class="small">Session JSON controls what the UI shows and may open.</text>
+
+  <path class="arrow" d="M220 274 L220 330"/>
+  <text x="238" y="305" class="tiny">hook event</text>
+
+  <path class="arrow" d="M220 416 L220 492"/>
+  <text x="238" y="458" class="tiny">runs command</text>
+
+  <path class="arrow" d="M358 546 C428 546,432 260,492 260"/>
+  <text x="376" y="490" class="tiny">write atomic JSON</text>
+
+  <path class="arrow" d="M788 244 C846 244,858 236,918 236"/>
+  <text x="813" y="223" class="tiny">poll and read</text>
+
+  <path class="arrow" d="M1060 284 L1060 342"/>
+  <text x="1078" y="316" class="tiny">render</text>
+
+  <path class="arrow-muted" d="M918 394 C846 394,842 286,788 286"/>
+  <text x="801" y="374" class="tiny">dismiss deletes file</text>
+
+  <path class="arrow-muted" d="M1060 446 L1060 505"/>
+  <text x="1078" y="478" class="tiny">row click</text>
+
+  <path class="arrow-muted" d="M1060 622 L1060 591"/>
+  <text x="1078" y="612" class="tiny">read names and mode</text>
+
+  <path class="arrow-muted" d="M918 643 C855 643,810 568,748 568"/>
+  <text x="775" y="632" class="tiny">rename saves label</text>
+
+  <path class="arrow-red dashed" d="M640 324 L640 636"/>
+  <text x="658" y="636" class="tiny">state files are the key trust point</text>
+
+  <text x="64" y="720" class="tiny">Simple reading order: Claude emits event -> hook writes state -> app polls state -> panel shows status -> user can click/rename/dismiss.</text>
+</svg>
