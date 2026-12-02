@@ -42,13 +42,18 @@ CURSOR_HOOKS="$CURSOR_HOOKS" \
 /usr/bin/python3 <<'PYEOF'
 import json
 import os
+import shlex
 import shutil
 import time
 
 project_dir = os.environ["PROJECT_DIR"]
 claude_settings = os.environ["CLAUDE_SETTINGS"]
 cursor_hooks = os.environ["CURSOR_HOOKS"]
-base_cmd = "/usr/bin/python3 {}/signal_hook.py".format(project_dir)
+# Quote the path: install dirs with spaces (e.g. "Claude code projects")
+# would otherwise split into multiple args and break every hook.
+base_cmd = "/usr/bin/python3 {}".format(
+    shlex.quote(os.path.join(project_dir, "signal_hook.py"))
+)
 
 # --- Claude Code hooks (PascalCase events) ----------------------------------
 CLAUDE_EVENTS = {
@@ -155,7 +160,7 @@ echo "==> Done. Start the indicator with:"
 echo "      open \"$PROJECT_DIR/start.command\"     (or double-click it in Finder)"
 echo ""
 echo "    Optional alias (add to ~/.zshrc):"
-echo "      alias claude-signal='$PROJECT_DIR/.venv/bin/python $PROJECT_DIR/signal_app.py >/dev/null 2>&1 &'"
+echo "      alias claude-signal='\"$PROJECT_DIR/.venv/bin/python\" \"$PROJECT_DIR/signal_app.py\" >/dev/null 2>&1 &'"
 echo ""
 echo "    Hooks apply to NEW sessions started after this point:"
 echo "      - Claude Code: ~/.claude/settings.json"
